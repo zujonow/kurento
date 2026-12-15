@@ -289,14 +289,15 @@ typedef struct _KmsRecvBranch
   gulong probe_id;              /* branch probe; lives as long as the branch */
 
   /* Read and written by the branch probe, so they are atomic rather than
-   * guarded by KMS_ELEMENT_LOCK. The probe must not take that lock: a thread
-   * holding it may be inside gst_pad_remove_probe(), which waits for a running
-   * probe callback to return, and the two would deadlock. */
+   * guarded by KMS_ELEMENT_LOCK, which the probe does not take: it runs on
+   * rtpbin's streaming threads for every buffer. */
   gint drop;                    /* 1 while parked: the probe swallows data */
   gint revive_pending;          /* CAS latch; 1 once a revival is queued */
 
-  /* The hash table holds one reference; a revival in flight holds another, so
-   * that pad-removed cannot free the branch underneath it. */
+  /* The hash table holds one reference, the branch probe another (dropped by
+   * its destroy notify) and a revival in flight a third, so that neither
+   * pad-removed nor dispose can free the branch underneath a running probe
+   * callback or revival. */
   gint refcount;
 
   /* Not reffed: a branch never outlives the endpoint that owns it, and taking a
@@ -338,10 +339,28 @@ kms_recv_branch_ref (KmsRecvBranch *branch)
   return branch;
 }
 
-/* Drops the last reference. It must not change element state nor touch the bin:
- * it also runs from dispose(), where GstBin still owns the elements and is
- * about to tear them down itself.
- */
+/* Frees a branch nobody references any more. It must not change element state
+ * nor touch the bin: it also runs from dispose(), where GstBin still owns the
+ * elements and is about to tear them down itself. */
+static void
+kms_recv_branch_free (KmsRecvBranch *branch)
+{
+  g_clear_pointer (&branch->rtpbin_pad, gst_object_unref);
+  g_clear_pointer (&branch->element, gst_object_unref);
+  g_clear_pointer (&branch->caps, gst_caps_unref);
+  g_free (branch->pad_name);
+
+  g_slice_free (KmsRecvBranch, branch);
+}
+
+static gboolean
+kms_recv_branch_free_idle (gpointer data)
+{
+  kms_recv_branch_free (data);
+
+  return G_SOURCE_REMOVE;
+}
+
 static void
 kms_recv_branch_unref (KmsRecvBranch *branch)
 {
@@ -349,20 +368,51 @@ kms_recv_branch_unref (KmsRecvBranch *branch)
     return;
   }
 
-  /* Before freeing anything the probe reads. gst_pad_remove_probe() waits for a
-   * running callback to return, so afterwards no probe can be looking at this
-   * branch. */
+  kms_recv_branch_free (branch);
+}
+
+/* Destroy notify of the branch probe, which holds a reference of its own.
+ *
+ * gst_pad_remove_probe() does not wait for a callback that is running on a
+ * streaming thread: it unhooks the probe and returns, and GStreamer calls this
+ * only once that callback has returned. Freeing the branch right after removing
+ * the probe -- as this code used to -- let a callback still running with RTP
+ * flowing read and write freed memory, which corrupted the heap when
+ * RtpEndpoints were released mid-stream (KMS aborting with "malloc(): unsorted
+ * double linked list corrupted" after kms_base_rtp_endpoint_detach_branch).
+ *
+ * This can run with the pad's object lock held, on the streaming thread. If it
+ * drops the last reference, the free (which unrefs that very pad) is deferred
+ * to the main context rather than done here. */
+static void
+kms_recv_branch_probe_destroy (gpointer data)
+{
+  KmsRecvBranch *branch = data;
+
+  if (!g_atomic_int_dec_and_test (&branch->refcount)) {
+    return;
+  }
+
+  g_idle_add (kms_recv_branch_free_idle, branch);
+}
+
+/* Ends a branch for good: removes its probe and drops the owner's reference
+ * (the hash table's, or the caller's after stealing it from the table). The
+ * branch itself lives on until a running probe callback, or a revival in
+ * flight, has let go of it. */
+static void
+kms_recv_branch_retire (KmsRecvBranch *branch)
+{
+  if (branch == NULL) {
+    return;
+  }
+
   if (branch->probe_id != 0 && branch->rtpbin_pad != NULL) {
     gst_pad_remove_probe (branch->rtpbin_pad, branch->probe_id);
     branch->probe_id = 0;
   }
 
-  g_clear_pointer (&branch->rtpbin_pad, gst_object_unref);
-  g_clear_pointer (&branch->element, gst_object_unref);
-  g_clear_pointer (&branch->caps, gst_caps_unref);
-  g_free (branch->pad_name);
-
-  g_slice_free (KmsRecvBranch, branch);
+  kms_recv_branch_unref (branch);
 }
 
 /* RtpBin receive branches end */
@@ -3124,8 +3174,9 @@ kms_base_rtp_endpoint_attach_branch (KmsBaseRtpEndpoint *self,
  * one of rtpbin's -- which serves every SSRC of the session and may itself be
  * blocked inside the agnosticbin.
  *
- * `data` is an owned pad name, not a branch: by the time this runs, pad-removed
- * or a same-name re-add may have freed the branch it was queued for.
+ * `data` is an owned KmsReviveJob (weak endpoint ref + pad name), not a
+ * branch: by the time this runs, pad-removed or a same-name re-add may have
+ * freed the branch it was queued for, and dispose may have freed the endpoint.
  */
 /* Called from the branch probe, on a streaming thread. Hands the worker an
  * owned pad name and never a KmsRecvBranch pointer: by the time the task runs,
@@ -3134,33 +3185,68 @@ kms_base_rtp_endpoint_attach_branch (KmsBaseRtpEndpoint *self,
  * This is the one place the probe path touches KMS_ELEMENT_LOCK, and only to
  * close the race against dispose() freeing the pool. It is safe because nothing
  * that holds the lock ever waits on this streaming thread. */
+/* A queued revival. Holds the endpoint only weakly: dispose() lets queued
+ * revivals run after it returns (it cannot wait for them), and the endpoint may
+ * be finalized by then. A plain pointer here was a use-after-free -- the worker
+ * took KMS_ELEMENT_LOCK on freed memory. */
+typedef struct _KmsReviveJob
+{
+  GWeakRef self;
+  gchar *pad_name;
+} KmsReviveJob;
+
+static void
+kms_revive_job_free (KmsReviveJob *job)
+{
+  g_weak_ref_clear (&job->self);
+  g_free (job->pad_name);
+  g_free (job);
+}
+
 static void
 kms_base_rtp_endpoint_queue_revive (KmsBaseRtpEndpoint *self,
     const gchar *pad_name)
 {
-  gchar *copy = g_strdup (pad_name);
+  KmsReviveJob *job = g_new0 (KmsReviveJob, 1);
+
+  g_weak_ref_init (&job->self, self);
+  job->pad_name = g_strdup (pad_name);
 
   KMS_ELEMENT_LOCK (self);
 
   if (self->priv->revive_pool != NULL) {
-    g_thread_pool_push (self->priv->revive_pool, copy, NULL);
-    copy = NULL;
+    g_thread_pool_push (self->priv->revive_pool, job, NULL);
+    job = NULL;
   }
 
   KMS_ELEMENT_UNLOCK (self);
 
-  g_free (copy);
+  if (job != NULL) {
+    kms_revive_job_free (job);
+  }
 }
 
 static void
 kms_base_rtp_endpoint_revive_branch_async (gpointer data, gpointer user_data)
 {
-  KmsBaseRtpEndpoint *self = KMS_BASE_RTP_ENDPOINT (user_data);
-  gchar *pad_name = data;
+  KmsReviveJob *job = data;
+  KmsBaseRtpEndpoint *self;
+  gchar *pad_name;
   KmsRecvBranch *branch = NULL, *current;
   GstPad *pad = NULL;
   gboolean revive = FALSE;
   gint silent_for;
+
+  /* Strong reference for the whole task, or nothing if the endpoint is
+   * already being disposed/finalized. */
+  self = g_weak_ref_get (&job->self);
+  pad_name = g_steal_pointer (&job->pad_name);
+  kms_revive_job_free (job);
+
+  if (self == NULL) {
+    g_free (pad_name);
+    return;
+  }
 
   KMS_ELEMENT_LOCK (self);
 
@@ -3185,6 +3271,7 @@ kms_base_rtp_endpoint_revive_branch_async (gpointer data, gpointer user_data)
 
   if (branch == NULL) {
     g_free (pad_name);
+    gst_object_unref (self);
     return;
   }
 
@@ -3234,6 +3321,9 @@ done:
   gst_object_unref (pad);
   kms_recv_branch_unref (branch);
   g_free (pad_name);
+  /* May be the last reference: dispose() then runs on this pool thread, which
+   * is fine -- it frees this pool with wait=FALSE, never waiting on itself. */
+  gst_object_unref (self);
 }
 
 static void
@@ -3317,12 +3407,11 @@ kms_base_rtp_endpoint_rtpbin_pad_added (GstElement *rtpbin,
 
   KMS_ELEMENT_UNLOCK (self);
 
-  /* Outside the lock: dropping the last reference removes the stale branch's
-   * probe, and gst_pad_remove_probe() waits for a running callback that may
-   * itself be waiting for this lock. */
+  /* Outside the lock: detaching takes it, and removing the stale branch's
+   * probe takes that pad's object lock. */
   if (stale != NULL) {
     kms_base_rtp_endpoint_detach_branch (self, stale);
-    kms_recv_branch_unref (stale);
+    kms_recv_branch_retire (stale);
   }
 
   /* Watches this pad for as long as the branch exists: notes that data is
@@ -3333,7 +3422,8 @@ kms_base_rtp_endpoint_rtpbin_pad_added (GstElement *rtpbin,
   branch->probe_id = gst_pad_add_probe (pad,
       GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST
       | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-      kms_base_rtp_endpoint_branch_probe, branch, NULL);
+      kms_base_rtp_endpoint_branch_probe, kms_recv_branch_ref (branch),
+      kms_recv_branch_probe_destroy);
 
   kms_base_rtp_endpoint_attach_branch (self, branch);
 
@@ -3351,7 +3441,7 @@ kms_base_rtp_endpoint_rtpbin_pad_removed (GstElement *rtpbin,
 
   KMS_ELEMENT_LOCK (self);
 
-  /* May fire while GstBin tears down rtpbin, after dispose() cleared this */
+  /* dispose() disconnects this handler; this covers a call already running */
   if (self->priv->recv_branches == NULL) {
     KMS_ELEMENT_UNLOCK (self);
     return;
@@ -3391,9 +3481,10 @@ kms_base_rtp_endpoint_rtpbin_pad_removed (GstElement *rtpbin,
 
   kms_base_rtp_endpoint_detach_branch (self, branch);
 
-  /* Drops the hash table's reference. A revival still running holds its own, so
-   * the branch outlives this call if it has to. */
-  kms_recv_branch_unref (branch);
+  /* Removes the probe and drops the hash table's reference. A probe callback or
+   * a revival still running holds its own, so the branch outlives this call if
+   * it has to. */
+  kms_recv_branch_retire (branch);
 }
 
 static GstPadProbeReturn
@@ -4096,6 +4187,20 @@ kms_base_rtp_endpoint_dispose (GObject *gobject)
 
   GST_DEBUG_OBJECT (self, "dispose");
 
+  /* Every rtpbin handler was connected with this endpoint as its data, and
+   * rtpbin can outlive it: when a pipeline is destroyed with media flowing,
+   * GstBin can free the endpoint before the last reference to its rtpbin goes,
+   * and rtpbin's own teardown then removes its pads and emits pad-removed. The
+   * handler took KMS_ELEMENT_LOCK on the freed endpoint -- a write into freed
+   * heap that later aborted KMS in malloc/free or pthread_mutex_lock ("malloc():
+   * unsorted double linked list corrupted", exit 133). Nothing may call back
+   * into this endpoint once it is being disposed. Cleared so that a second
+   * dispose() does not touch a rtpbin GstBin has since released. */
+  if (self->priv->rtpbin != NULL) {
+    g_signal_handlers_disconnect_by_data (self->priv->rtpbin, self);
+    self->priv->rtpbin = NULL;
+  }
+
   if (self->priv->audio_config->ssrc != 0) {
     kms_base_rtp_endpoint_stop_signal (self, AUDIO_RTP_SESSION,
         self->priv->audio_config->ssrc);
@@ -4131,17 +4236,18 @@ kms_base_rtp_endpoint_dispose (GObject *gobject)
   self->priv->revive_pool = NULL;
   KMS_ELEMENT_UNLOCK (self);
 
-  /* Let the queued revivals run rather than discarding them: each owns a pad
-   * name that only it can free. With recv_branches already gone they look
-   * nothing up and return immediately. Not waiting, for the same reason as the
-   * removal pool above -- a worker may be inside gst_bin_add() on this bin. */
+  /* Let the queued revivals run rather than discarding them: each owns a job
+   * that only it can free. Their weak reference to this endpoint is already
+   * cleared (we are disposing), so they return immediately; one already
+   * running holds a strong reference, which is why dispose is running only
+   * after it. Not waiting, for the same reason as the removal pool above -- a
+   * worker may be inside gst_bin_add() on this bin. */
   if (pool != NULL) {
     g_thread_pool_free (pool, FALSE, FALSE);
   }
 
-  /* Destroy the branches outside the lock: dropping a branch's last reference
-   * removes its probe, and gst_pad_remove_probe() waits for a running callback
-   * -- which, for the branch probe, may be in
+  /* Retire the branches outside the lock: removing a branch's probe takes the
+   * pad's object lock, and a probe callback running meanwhile may be in
    * kms_base_rtp_endpoint_queue_revive() waiting for this very lock.
    *
    * Must happen before chaining up: GstBin's dispose destroys the children
@@ -5069,7 +5175,7 @@ kms_base_rtp_endpoint_init (KmsBaseRtpEndpoint *self)
 
   /* The key is the branch's own pad_name, freed with the branch itself */
   self->priv->recv_branches = g_hash_table_new_full (g_str_hash, g_str_equal,
-      NULL, (GDestroyNotify) kms_recv_branch_unref);
+      NULL, (GDestroyNotify) kms_recv_branch_retire);
   self->priv->audio_recv = NULL;
   self->priv->video_recv = NULL;
 
@@ -5079,8 +5185,10 @@ kms_base_rtp_endpoint_init (KmsBaseRtpEndpoint *self)
 
   /* One thread: revivals must be serialized. Two running at once for the same
    * media could both pass the silence check before either claimed it. */
+  /* No user_data: each job carries a weak reference to the endpoint instead,
+   * since jobs can outlive it (see KmsReviveJob). */
   self->priv->revive_pool =
-      g_thread_pool_new (kms_base_rtp_endpoint_revive_branch_async, self, 1,
+      g_thread_pool_new (kms_base_rtp_endpoint_revive_branch_async, NULL, 1,
       FALSE, NULL);
 
   self->priv->audio_recv_last_ms = kms_base_rtp_endpoint_now_ms ();
