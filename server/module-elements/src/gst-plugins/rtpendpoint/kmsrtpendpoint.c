@@ -787,6 +787,46 @@ kms_rtp_endpoint_configure_media (KmsBaseSdpEndpoint *base_sdp_endpoint,
 
 /* Configure media SDP end */
 
+/* Lets a remote SSRC that moves to a new address keep being received.
+ *
+ * By default, an RTPSession that already knows a remote SSRC drops every packet
+ * of that SSRC arriving from any other address, treating it as a third-party
+ * collision or a loop, for as long as the source lives. A SIP peer whose RTP
+ * port changes mid-call (NAT rebinding, an SBC moving the media, a sender
+ * restarted with the same SSRC) then loses its inbound audio for good, and a
+ * parked receive branch never sees the packets it needs to be revived.
+ *
+ * With "favor-new" the new address takes over and the old one is kept as a
+ * known conflict, so a stray packet from it is still dropped. This admits
+ * nothing that was not admitted already: a new SSRC from a new address is
+ * accepted anyway, and takes the media over. */
+static void
+kms_rtp_endpoint_favor_new_sources (KmsRtpEndpoint *self,
+    const GstSDPMedia *media)
+{
+  const gchar *media_str = gst_sdp_media_get_media (media);
+  GObject *rtpsession;
+  guint session_id;
+
+  if (g_strcmp0 (AUDIO_STREAM_NAME, media_str) == 0) {
+    session_id = AUDIO_RTP_SESSION;
+  } else if (g_strcmp0 (VIDEO_STREAM_NAME, media_str) == 0) {
+    session_id = VIDEO_RTP_SESSION;
+  } else {
+    return;
+  }
+
+  rtpsession =
+      kms_base_rtp_endpoint_get_internal_session (KMS_BASE_RTP_ENDPOINT (self),
+      session_id);
+  if (rtpsession == NULL) {
+    return;
+  }
+
+  g_object_set (rtpsession, "favor-new", TRUE, NULL);
+  g_object_unref (rtpsession);
+}
+
 #define COMEDIA_RTCP_SAME_AS_RTP 0
 #define COMEDIA_RTCP_RTP_PLUS_ONE -1
 
@@ -1037,6 +1077,8 @@ kms_rtp_endpoint_start_transport_send (KmsBaseSdpEndpoint *base_sdp_endpoint,
     if (conn == NULL) {
       continue;
     }
+
+    kms_rtp_endpoint_favor_new_sources (self, media);
 
     // Check if connection-oriented mode ("COMEDIA") is used and we are
     // the passive peer, so the remote IP and port will be discovered
