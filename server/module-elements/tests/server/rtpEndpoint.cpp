@@ -175,7 +175,7 @@ static void
 media_state_changes ()
 {
   BOOST_TEST_MESSAGE ("Start test: media_state_changes");
-  media_state_changes_impl (false);
+  media_state_changes_impl (false, false);
 }
 
 #ifndef DISABLE_IPV6_TESTS
@@ -183,7 +183,7 @@ static void
 media_state_changes_ipv6 ()
 {
   BOOST_TEST_MESSAGE ("Start test: media_state_changes_ipv6");
-  media_state_changes_impl (true);
+  media_state_changes_impl (true, false);
 }
 #endif
 
@@ -249,7 +249,7 @@ static void
 connection_state_changes ()
 {
   BOOST_TEST_MESSAGE ("Start test: connection_state_changes");
-  connection_state_changes_impl (false);
+  connection_state_changes_impl (false, false);
 }
 
 #ifndef DISABLE_IPV6_TESTS
@@ -257,7 +257,7 @@ static void
 connection_state_changes_ipv6 ()
 {
   BOOST_TEST_MESSAGE ("Start test: connection_state_changes_ipv6");
-  connection_state_changes_impl (true);
+  connection_state_changes_impl (true, false);
 }
 #endif
 
