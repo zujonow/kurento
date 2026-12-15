@@ -56,6 +56,7 @@ typedef enum
 struct _KmsEncTreeBinPrivate
 {
   GstElement *enc;
+  GstElement *parser;           /* Only used by encoders that need one (x265) */
   EncoderType enc_type;
   RembEventManager *remb_manager;
 
@@ -65,6 +66,13 @@ struct _KmsEncTreeBinPrivate
 
   gint max_bitrate;
   gint min_bitrate;
+
+  /* EOS went through the encoder: it has been drained and, if a new stream
+   * arrives, it has to be reset before encoding it */
+  gint eos_seen;
+  /* Sequence number of the flush events that reset the encoder (0 if none):
+   * the encoder forwards the same events, which do not leave the tree bin */
+  guint reset_seqnum;
 };
 
 static const gchar *
@@ -264,6 +272,14 @@ kms_enc_tree_bin_set_encoder_type (KmsEncTreeBin * self)
   g_free (name);
 }
 
+static gboolean
+kms_enc_tree_bin_caps_are_h265 (const GstCaps * caps)
+{
+  return gst_caps_get_size (caps) > 0 &&
+      g_strcmp0 (gst_structure_get_name (gst_caps_get_structure (caps, 0)),
+      "video/x-h265") == 0;
+}
+
 static void
 kms_enc_tree_bin_create_encoder_for_caps (KmsEncTreeBin * self,
     const GstCaps * caps, GstStructure * codec_configs)
@@ -287,8 +303,25 @@ kms_enc_tree_bin_create_encoder_for_caps (KmsEncTreeBin * self,
   }
 
   encoder_factory = NULL;
-  filtered_list =
-      gst_element_factory_list_filter (encoder_list, caps, GST_PAD_SRC, FALSE);
+
+  /* x265enc can only produce stream-format=byte-stream, but muxers request
+   * hvc1. Ignore the bitstream-format fields to find the encoder; a parser
+   * after the encoder converts to whatever format is requested downstream. */
+  if (kms_enc_tree_bin_caps_are_h265 (caps)) {
+    GstStructure *structure;
+    GstCaps *caps_copy;
+
+    structure = gst_structure_copy (gst_caps_get_structure (caps, 0));
+    gst_structure_remove_fields (structure, "stream-format", "alignment",
+        "profile", "level", "tier", NULL);
+    caps_copy = gst_caps_new_full (structure, NULL);
+    filtered_list = gst_element_factory_list_filter (encoder_list, caps_copy,
+        GST_PAD_SRC, FALSE);
+    gst_caps_unref (caps_copy);
+  } else {
+    filtered_list = gst_element_factory_list_filter (encoder_list, caps,
+        GST_PAD_SRC, FALSE);
+  }
 
   for (l = filtered_list; l != NULL && encoder_factory == NULL; l = l->next) {
     encoder_factory = GST_ELEMENT_FACTORY (l->data);
@@ -426,6 +459,18 @@ bitrate_callback (RembEventManager * remb_manager, guint bitrate,
 }
 
 static GstPadProbeReturn
+enc_src_flush_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  KmsEncTreeBin *self = data;
+  GstEvent *event = gst_pad_probe_info_get_event (info);
+  guint seqnum = g_atomic_int_get (&self->priv->reset_seqnum);
+
+  /* Only the flush events of the reset are dropped, not the ones of a seek */
+  return (seqnum != 0 && GST_EVENT_SEQNUM (event) == seqnum) ?
+      GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn
 tag_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
 {
   GstEvent *event = gst_pad_probe_info_get_event (info);
@@ -441,6 +486,51 @@ tag_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
       self->priv->tag_bitrate = bitrate;
       kms_enc_tree_bin_set_target_bitrate (self);
     }
+  }
+
+  return GST_PAD_PROBE_OK;
+}
+
+/*
+ * An encoder that received EOS has drained its frames and, for some of them
+ * (x264enc: the lookahead thread is stopped), cannot encode any more. When
+ * the same stream is played again (a PlayerEndpoint after stop and play) the
+ * caps are the same, so nothing makes the encoder to be configured again.
+ * When a new stream starts after an EOS, the encoder is reset with a flush
+ * that is sent to its sink pad, and its src pad does not forward it: the
+ * elements that follow have seen the EOS and the new stream-start, which is
+ * all that they need, and a flush there would drop what is in flight.
+ */
+static GstPadProbeReturn
+enc_sink_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  KmsEncTreeBin *self = data;
+  GstEvent *event = gst_pad_probe_info_get_event (info);
+
+  if (GST_EVENT_TYPE (event) == GST_EVENT_EOS) {
+    g_atomic_int_set (&self->priv->eos_seen, TRUE);
+  } else if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_STOP) {
+    /* A flush of the stream (a seek) resets the encoder by itself; not the
+     * ones of the reset below */
+    if (GST_EVENT_SEQNUM (event) !=
+        (guint32) g_atomic_int_get (&self->priv->reset_seqnum)) {
+      g_atomic_int_set (&self->priv->eos_seen, FALSE);
+    }
+  } else if (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START
+      && g_atomic_int_compare_and_exchange (&self->priv->eos_seen, TRUE,
+          FALSE)) {
+    GstEvent *start = gst_event_new_flush_start ();
+    GstEvent *stop = gst_event_new_flush_stop (FALSE);
+    guint seqnum = gst_util_seqnum_next ();
+
+    GST_DEBUG_OBJECT (self, "New stream after EOS, resetting the encoder");
+
+    gst_event_set_seqnum (start, seqnum);
+    gst_event_set_seqnum (stop, seqnum);
+    g_atomic_int_set (&self->priv->reset_seqnum, seqnum);
+    gst_pad_send_event (pad, start);
+    gst_pad_send_event (pad, stop);
+    g_atomic_int_set (&self->priv->reset_seqnum, 0);
   }
 
   return GST_PAD_PROBE_OK;
@@ -502,6 +592,58 @@ check_caps_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
   return GST_PAD_PROBE_OK;
 }
 
+/*
+ * x265enc cannot be initialized when the input caps have a variable framerate
+ * (framerate=0/1, or no framerate at all): libx265 fails with "Frame rate
+ * numerator and denominator must be specified". WebRTC/RTP sources usually
+ * negotiate exactly that. The other encoders used here (x264enc, openh264enc,
+ * vp9enc, av1enc) accept it, so only x265 needs this.
+ *
+ * Instead of adding a videorate (which would duplicate/drop frames and add
+ * latency) we only rewrite the framerate field in the caps event that reaches
+ * the encoder. Buffer timestamps are not touched.
+ *
+ * Known limitation: libx265 rate control uses this framerate, so with it fixed
+ * to 30 the real bitrate scales with real_fps / 30 (measured: target 500 kbps
+ * gives ~180 kbps at 10 fps and ~1010 kbps at 60 fps).
+ */
+#define X265_DEFAULT_FRAMERATE_N 30
+
+static GstPadProbeReturn
+x265_framerate_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  GstEvent *event = gst_pad_probe_info_get_event (info);
+  GstEvent *new_event;
+  GstCaps *caps;
+  GstStructure *st;
+  gint num = 0, den = 1;
+
+  if (GST_EVENT_TYPE (event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+
+  gst_event_parse_caps (event, &caps);
+  st = gst_caps_get_structure (caps, 0);
+
+  if (gst_structure_get_fraction (st, "framerate", &num, &den) && num != 0) {
+    return GST_PAD_PROBE_OK;
+  }
+
+  GST_INFO ("Variable framerate in caps, using %d/1 for x265enc: %"
+      GST_PTR_FORMAT, X265_DEFAULT_FRAMERATE_N, caps);
+
+  caps = gst_caps_copy (caps);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION,
+      X265_DEFAULT_FRAMERATE_N, 1, NULL);
+  new_event = gst_event_new_caps (caps);
+  gst_event_set_seqnum (new_event, gst_event_get_seqnum (event));
+  info->data = new_event;
+  gst_caps_unref (caps);
+  gst_event_unref (event);
+
+  return GST_PAD_PROBE_OK;
+}
+
 static gboolean
 kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
     GstStructure * codec_configs)
@@ -509,7 +651,7 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
   KmsTreeBin *tree_bin = KMS_TREE_BIN (self);
   GstElement *rate, *convert, *mediator, *output_tee, *capsfilter = NULL;
   GstElement *queue;
-  GstPad *enc_src;
+  GstPad *enc_src, *enc_sink;
 
   kms_enc_tree_bin_create_encoder_for_caps (self, caps, codec_configs);
 
@@ -531,7 +673,15 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
       bitrate_callback, self, NULL);
   gst_pad_add_probe (enc_src, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
       tag_event_probe, self, NULL);
+  gst_pad_add_probe (enc_src, GST_PAD_PROBE_TYPE_EVENT_FLUSH,
+      enc_src_flush_probe, self, NULL);
   g_object_unref (enc_src);
+
+  enc_sink = gst_element_get_static_pad (self->priv->enc, "sink");
+  /* EVENT_DOWNSTREAM does not include the flush events */
+  gst_pad_add_probe (enc_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+      GST_PAD_PROBE_TYPE_EVENT_FLUSH, enc_sink_event_probe, self, NULL);
+  g_object_unref (enc_sink);
 
   rate = kms_utils_create_rate_for_caps (caps, GST_DEFAULT_NAME);
   convert = kms_utils_create_convert_for_caps (caps, GST_DEFAULT_NAME);
@@ -551,10 +701,25 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
   if (rate) {
     gst_element_sync_state_with_parent (rate);
   }
+  if (self->priv->enc_type == X265) {
+    self->priv->parser =
+        kms_utils_element_factory_make ("h265parse", GST_DEFAULT_NAME);
+
+    gst_bin_add (GST_BIN (self), self->priv->parser);
+    gst_element_sync_state_with_parent (self->priv->parser);
+
+    enc_sink = gst_element_get_static_pad (self->priv->enc, "sink");
+    gst_pad_add_probe (enc_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+        x265_framerate_probe, NULL, NULL);
+    g_object_unref (enc_sink);
+  }
+
   // FIXME: This is a hack to avoid an error on x264enc that does not work
   // properly with some raw formats, this should be fixed in gstreamer
-  // but until this is done this hack makes it work
-  if (self->priv->enc_type == X264) {
+  // but until this is done this hack makes it work.
+  // x265enc also needs it: otherwise videoconvert may negotiate 4:4:4 and the
+  // result would be an H265 main-444 stream that most players cannot decode.
+  if (self->priv->enc_type == X264 || self->priv->enc_type == X265) {
     GstCaps *filter_caps = gst_caps_from_string ("video/x-raw,format=I420");
     GstPad *sink;
 
@@ -583,6 +748,9 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
   if (self->priv->enc_type == X264) {
     gst_element_link_many (convert, mediator, capsfilter, queue,
         self->priv->enc, output_tee, NULL);
+  } else if (self->priv->enc_type == X265) {
+    gst_element_link_many (convert, mediator, capsfilter, queue,
+        self->priv->enc, self->priv->parser, output_tee, NULL);
   } else {
     gst_element_link_many (convert, mediator, queue, self->priv->enc,
         output_tee, NULL);

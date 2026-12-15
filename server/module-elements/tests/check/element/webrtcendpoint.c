@@ -18,12 +18,33 @@
 #include <gst/check/gstcheck.h>
 #include <gst/sdp/gstsdpmessage.h>
 #include <webrtcendpoint/kmsicecandidate.h>
+#include <webrtcendpoint/kmsiceniceagent.h>
+#include <webrtcendpoint/kmswebrtcsession.h>
 
 #include <commons/kmselementpadtype.h>
 #include <commons/kmsutils.h>
 
 #include <nice/address.h>
 #include <nice/interfaces.h>
+
+#include <openssl/crypto.h>
+
+/* Every test runs in a forked process that ends with exit(). Among the exit
+ * handlers there is GStreamer's gst_deinit(), registered by gst_check_init()
+ * before OpenSSL is initialized (which happens when the DTLS elements are
+ * first used), so OpenSSL's own exit handler, OPENSSL_cleanup(), runs first
+ * and frees its global state. Then gst_deinit() stops the GstTask threads and
+ * destroys the leftover DTLS connections, which still use OpenSSL: the
+ * threads' thread-local destructors and SSL_free() hit the already freed
+ * locks and tables and crash randomly (SIGSEGV in CRYPTO_THREAD_read_lock,
+ * SIGABRT in free()). Tell OpenSSL not to register its exit handler; the
+ * process is about to die anyway. This has to happen before OpenSSL is
+ * initialized for the first time. */
+static void __attribute__ ((constructor))
+disable_openssl_atexit_cleanup (void)
+{
+  OPENSSL_init_crypto (OPENSSL_INIT_NO_ATEXIT, NULL);
+}
 
 #define KMS_VIDEO_PREFIX "video_src_"
 #define KMS_AUDIO_PREFIX "audio_src_"
@@ -321,6 +342,7 @@ connect_sink_on_srcpad_added (GstElement * element, GstPad * pad,
 {
   GstElement *sink;
   GstPad *sinkpad;
+  GstPadLinkReturn ret;
 
   if (g_str_has_prefix (GST_PAD_NAME (pad), KMS_AUDIO_PREFIX)) {
     GST_DEBUG_OBJECT (pad, "Connecting audio stream");
@@ -334,8 +356,17 @@ connect_sink_on_srcpad_added (GstElement * element, GstPad * pad,
   }
 
   sinkpad = gst_element_get_static_pad (sink, "sink");
-  gst_pad_link (pad, sinkpad);
+  ret = gst_pad_link (pad, sinkpad);
   g_object_unref (sinkpad);
+  /* Runs in a streaming thread: report the failure now instead of as a
+   * test timeout later. */
+  if (ret != GST_PAD_LINK_OK) {
+    GST_ERROR_OBJECT (pad, "Cannot link to the sink: %s",
+        gst_pad_link_get_name (ret));
+    g_printerr ("ERROR: cannot link %s to its sink: %s\n", GST_PAD_NAME (pad),
+        gst_pad_link_get_name (ret));
+  }
+  fail_unless (ret == GST_PAD_LINK_OK, "Cannot link the src pad to the sink");
   gst_element_sync_state_with_parent (sink);
 }
 
@@ -375,6 +406,23 @@ connect_sink_async (GstElement * webrtcendpoint, GstElement * src,
       (GClosureNotify) kms_connect_data_destroy, 0);
 }
 
+/* The software AV1 encoder (aom) defaults to cpu-used=0, its slowest and
+ * highest-quality setting: ~3 fps at 320x240 on one core, so negotiating and
+ * getting the first frames through can take longer than the check timeout
+ * when the machine is loaded. These tests only check the RTP/WebRTC plumbing,
+ * not encoding quality, so use the fastest setting. */
+static GstElement *
+create_video_encoder (const gchar * video_enc_name)
+{
+  GstElement *enc = gst_element_factory_make (video_enc_name, NULL);
+
+  if (enc != NULL && g_str_equal (video_enc_name, "av1enc")) {
+    g_object_set (enc, "cpu-used", 8, NULL);
+  }
+
+  return enc;
+}
+
 static void
 test_video_sendonly (const gchar * video_enc_name, GstStaticCaps expected_caps,
     gchar * codec, gboolean bundle,
@@ -390,7 +438,7 @@ test_video_sendonly (const gchar * video_enc_name, GstStaticCaps expected_caps,
   GstSDPMessage *offer, *answer;
   GstElement *pipeline = gst_pipeline_new (NULL);
   GstElement *videotestsrc = gst_element_factory_make ("videotestsrc", NULL);
-  GstElement *video_enc = gst_element_factory_make (video_enc_name, NULL);
+  GstElement *video_enc = create_video_encoder (video_enc_name);
   GstElement *sender = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *receiver = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *outputfakesink = gst_element_factory_make ("fakesink", NULL);
@@ -572,9 +620,9 @@ test_video_sendrecv (const gchar * video_enc_name,
   GstElement *videotestsrc_answerer =
       gst_element_factory_make ("videotestsrc", NULL);
   GstElement *video_enc_offerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
   GstElement *video_enc_answerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
   GstElement *offerer = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *answerer = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *fakesink_offerer = gst_element_factory_make ("fakesink", NULL);
@@ -927,7 +975,7 @@ test_audio_video_sendonly_recvonly (const gchar * audio_enc_name,
   GstElement *audio_enc = gst_element_factory_make (audio_enc_name, NULL);
 
   GstElement *videotestsrc = gst_element_factory_make ("videotestsrc", NULL);
-  GstElement *video_enc = gst_element_factory_make (video_enc_name, NULL);
+  GstElement *video_enc = create_video_encoder (video_enc_name);
 
   GstElement *sender = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *receiver = gst_element_factory_make ("webrtcendpoint", NULL);
@@ -1114,9 +1162,9 @@ test_audio_video_sendrecv (const gchar * audio_enc_name,
   GstElement *videotestsrc_answerer =
       gst_element_factory_make ("videotestsrc", NULL);
   GstElement *video_enc_offerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
   GstElement *video_enc_answerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
 
   GstElement *offerer = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *answerer = gst_element_factory_make ("webrtcendpoint", NULL);
@@ -1328,9 +1376,9 @@ test_offerer_audio_video_answerer_video_sendrecv (const gchar * audio_enc_name,
   GstElement *videotestsrc_answerer =
       gst_element_factory_make ("videotestsrc", NULL);
   GstElement *video_enc_offerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
   GstElement *video_enc_answerer =
-      gst_element_factory_make (video_enc_name, NULL);
+      create_video_encoder (video_enc_name);
 
   GstElement *offerer = gst_element_factory_make ("webrtcendpoint", NULL);
   GstElement *answerer = gst_element_factory_make ("webrtcendpoint", NULL);
@@ -2729,6 +2777,137 @@ GST_START_TEST (set_external_ipv6_test)
 }
 GST_END_TEST
 
+static GstElement *
+create_video_webrtcendpoint (void)
+{
+  GArray *video_codecs_array;
+  gchar *video_codecs[] = { "VP8/90000", NULL };
+  GstElement *webrtcendpoint =
+      gst_element_factory_make ("webrtcendpoint", NULL);
+
+  video_codecs_array = create_codecs_array (video_codecs);
+  g_object_set (webrtcendpoint, "num-audio-medias", 0, "num-video-medias", 1,
+      "video-codecs", g_array_ref (video_codecs_array), NULL);
+  g_array_unref (video_codecs_array);
+
+  return webrtcendpoint;
+}
+
+/* Reads the "controlling-mode" of the libnice agent owned by a session */
+static gboolean
+session_ice_controlling_mode (GstElement * webrtcendpoint,
+    const gchar * sess_id)
+{
+  KmsSdpSession *sdp_sess = kms_base_sdp_endpoint_get_session (
+      KMS_BASE_SDP_ENDPOINT (webrtcendpoint), sess_id);
+  KmsWebrtcSession *sess;
+  gboolean controlling = FALSE;
+
+  fail_unless (sdp_sess != NULL);
+  sess = KMS_WEBRTC_SESSION (sdp_sess);
+  fail_unless (KMS_IS_ICE_NICE_AGENT (sess->agent));
+
+  g_object_get (kms_ice_nice_agent_get_agent (KMS_ICE_NICE_AGENT (sess->agent)),
+      "controlling-mode", &controlling, NULL);
+
+  return controlling;
+}
+
+/* Answers a remote offer and returns the ICE role taken by the endpoint */
+static gboolean
+answerer_ice_controlling_mode (gboolean ice_lite_offer)
+{
+  GstElement *webrtcendpoint = create_video_webrtcendpoint ();
+  GstSDPMessage *offer = NULL, *answer = NULL;
+  gchar *sess_id = NULL;
+  gboolean controlling;
+
+  const gchar *offer_str = "v=0\r\n"
+      "o=- 4115481872190049086 0 IN IP4 0.0.0.0\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=fingerprint:sha-256 34:05:1B:DC:3E:50:C7:45:15:D4:B7:42:31:1C:D9:11:5B:4D:61:CF:DB:47:B7:EC:E0:76:8E:E7:3D:EB:72:92\r\n"
+      "a=ice-options:trickle\r\n"
+      "%s"
+      "m=video 9 UDP/TLS/RTP/SAVPF 120\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=sendrecv\r\n"
+      "a=ice-pwd:ba52db4f140d7f0272f0b5329ef95aa2\r\n"
+      "a=ice-ufrag:66d7677a\r\n"
+      "a=mid:video0\r\n"
+      "a=rtcp-mux\r\n"
+      "a=rtpmap:120 VP8/90000\r\n"
+      "a=setup:actpass\r\n";
+  gchar *offer_txt =
+      g_strdup_printf (offer_str, ice_lite_offer ? "a=ice-lite\r\n" : "");
+
+  fail_unless (gst_sdp_message_new (&offer) == GST_SDP_OK);
+  fail_unless (gst_sdp_message_parse_buffer ((const guint8 *) offer_txt, -1,
+          offer) == GST_SDP_OK);
+  g_free (offer_txt);
+
+  g_signal_emit_by_name (webrtcendpoint, "create-session", &sess_id);
+  fail_unless (sess_id != NULL);
+  g_signal_emit_by_name (webrtcendpoint, "process-offer", sess_id, offer,
+      &answer);
+  fail_unless (answer != NULL);
+
+  controlling = session_ice_controlling_mode (webrtcendpoint, sess_id);
+
+  gst_sdp_message_free (offer);
+  gst_sdp_message_free (answer);
+  g_object_unref (webrtcendpoint);
+  g_free (sess_id);
+
+  return controlling;
+}
+
+/* A full agent answering a lite agent must be controlling (RFC 8445 6.1.1) */
+GST_START_TEST (answerer_is_ice_controlling_with_ice_lite_offer)
+{
+  fail_unless (answerer_ice_controlling_mode (TRUE));
+}
+GST_END_TEST
+
+/* Regular case: the answerer is controlled */
+GST_START_TEST (answerer_is_ice_controlled_with_full_ice_offer)
+{
+  fail_if (answerer_ice_controlling_mode (FALSE));
+}
+GST_END_TEST
+
+GST_START_TEST (offerer_is_ice_controlling)
+{
+  GstElement *offerer = create_video_webrtcendpoint ();
+  GstElement *answerer = create_video_webrtcendpoint ();
+  GstSDPMessage *offer = NULL, *answer = NULL;
+  gchar *offerer_sess = NULL, *answerer_sess = NULL;
+  gboolean ret = FALSE;
+
+  g_signal_emit_by_name (offerer, "create-session", &offerer_sess);
+  g_signal_emit_by_name (answerer, "create-session", &answerer_sess);
+  fail_unless (offerer_sess != NULL && answerer_sess != NULL);
+
+  g_signal_emit_by_name (offerer, "generate-offer", offerer_sess, &offer);
+  fail_unless (offer != NULL);
+  g_signal_emit_by_name (answerer, "process-offer", answerer_sess, offer,
+      &answer);
+  fail_unless (answer != NULL);
+  g_signal_emit_by_name (offerer, "process-answer", offerer_sess, answer,
+      &ret);
+  fail_unless (ret);
+
+  fail_unless (session_ice_controlling_mode (offerer, offerer_sess));
+  fail_if (session_ice_controlling_mode (answerer, answerer_sess));
+
+  gst_sdp_message_free (offer);
+  g_object_unref (offerer);
+  g_object_unref (answerer);
+  g_free (offerer_sess);
+  g_free (answerer_sess);
+}
+GST_END_TEST
+
 /*
  * End of test cases
  */
@@ -2798,6 +2977,10 @@ webrtcendpoint_test_suite (void)
 
   tcase_add_test (tc_chain, set_external_ipv4_test);
   tcase_add_test (tc_chain, set_external_ipv6_test);
+
+  tcase_add_test (tc_chain, answerer_is_ice_controlling_with_ice_lite_offer);
+  tcase_add_test (tc_chain, answerer_is_ice_controlled_with_full_ice_offer);
+  tcase_add_test (tc_chain, offerer_is_ice_controlling);
   return s;
 }
 
