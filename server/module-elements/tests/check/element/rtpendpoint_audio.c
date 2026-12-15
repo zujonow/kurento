@@ -821,6 +821,7 @@ typedef struct _SsrcReturnData
   guint buffers;                /* total buffers out of the receiver */
   guint mark;                   /* buffer count at the last step */
   guint step;
+  guint step_id;                /* the step timer; 0 once it removed itself */
   gboolean first_ssrc_flowed;
   gboolean second_ssrc_flowed;
   gboolean first_ssrc_resumed;  /* the point of the test */
@@ -868,6 +869,7 @@ ssrc_return_step (gpointer user_data)
       /* The regression: A is sending again on a branch that was parked */
       data->first_ssrc_resumed = (data->buffers > data->mark);
       g_main_loop_quit (data->loop);
+      data->step_id = 0;
 
       return G_SOURCE_REMOVE;
   }
@@ -894,7 +896,7 @@ GST_START_TEST (test_audio_ssrc_return)
       gst_element_factory_make ("rtpendpoint", NULL);
   GstElement *outputfakesink = gst_element_factory_make ("fakesink", NULL);
   gboolean answer_ok;
-  guint id, step_id;
+  guint id;
 
   data.loop = loop;
 
@@ -957,8 +959,8 @@ GST_START_TEST (test_audio_ssrc_return)
 
   data.injector = ssrc_start_injector (SSRC_RETURN_SSRC_A, data.recv_port);
 
-  step_id = g_timeout_add_seconds (SSRC_RETURN_STEP_SECONDS, ssrc_return_step,
-      &data);
+  data.step_id = g_timeout_add_seconds (SSRC_RETURN_STEP_SECONDS,
+      ssrc_return_step, &data);
   id = g_timeout_add_seconds (30, print_timedout_pipeline, pipeline);
 
   mark_point ();
@@ -973,7 +975,10 @@ GST_START_TEST (test_audio_ssrc_return)
       "Audio did not come back when the original SSRC resumed: its receive "
       "branch was parked and never attached again");
 
-  g_source_remove (step_id);
+  /* The step timer is normally gone already: its last step ends the loop */
+  if (data.step_id != 0) {
+    g_source_remove (data.step_id);
+  }
   g_source_remove (id);
 
   ssrc_stop_injector (&data.injector);
