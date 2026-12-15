@@ -117,6 +117,25 @@ RUN \
 echo "deb [signed-by=/etc/apt/keyrings/kurento.gpg] http://ubuntu.openvidu.io/$KMS_VERSION $UBUNTU_CODENAME main" \
     >/etc/apt/sources.list.d/kurento.list
 
+# Cache-busting argument for all layers that install packages from the Kurento
+# repository. The CI job sets it to a digest of the Apt repository state, so
+# that these layers are rebuilt whenever new packages are published, instead of
+# reusing a cached layer that contains an older version of the packages.
+# NOTE: Must be declared *after* the layers that are safe to cache (base tools,
+# repository key and repository line), and *before* the first layer that
+# installs something from the Kurento repository.
+# NOTE: BuildKit exposes every declared ARG to the `RUN` instructions that
+# follow, so a different value makes all of them miss the cache.
+ARG KMS_APT_STATE="unset"
+
+# Apply the latest Ubuntu updates (security fixes for glibc, GLib, OpenSSL,
+# etc.) on top of the base image, which can be weeks old.
+# NOTE: Placed after KMS_APT_STATE so this layer is not reused from the build
+# cache forever: it is rebuilt every time new Kurento packages are published.
+RUN \
+apt-get $APT_ARGS update && apt-get $APT_ARGS upgrade --yes \
+&& rm -rf /var/lib/apt/lists/*
+
 # Install GStremer Rust rtp plugins (custom build for kurento, needed for AV1 RTP support)
 RUN \ 
 apt-get $APT_ARGS update  \
@@ -171,12 +190,28 @@ echo "deb http://ddebs.ubuntu.com $UBUNTU_CODENAME main restricted universe mult
 && echo "deb http://ddebs.ubuntu.com ${UBUNTU_CODENAME}-updates main restricted universe multiverse" >>/etc/apt/sources.list.d/ddebs.list
 
 # Install debug packages.
-# The debug packages repository fails very often due to bad server state.
-# Try to update, and only if it works install debug symbols.
+# The debug packages repository fails very often due to bad server state, or
+# because ddebs.ubuntu.com has not yet published dbgsym packages that match the
+# base libraries already updated in the regular Ubuntu repositories.
+# Debug symbols are optional at runtime, so if this step fails, print a visible
+# warning and continue. Only this step is allowed to fail: the packages that are
+# required to run Kurento are installed in the steps above, which do fail the
+# build on error.
 RUN \
-apt-get $APT_ARGS update && apt-get $APT_ARGS install --no-install-recommends --yes \
-    kurento-dbg \
-&& rm -rf /var/lib/apt/lists/*
+{ \
+    apt-get $APT_ARGS update \
+    && apt-get $APT_ARGS install --no-install-recommends --yes \
+        kurento-dbg ; \
+} \
+|| { \
+    printf '\033[1;31m%s\033[0m\n' \
+        'WARNING: kurento-dbg could not be installed.' \
+        'This usually happens because ddebs.ubuntu.com has not yet published' \
+        'updated dbgsym packages that match the installed library versions.' \
+        'Debug symbols will be missing from this image.' \
+        'You can retry the build later, once ddebs.ubuntu.com catches up.'; \
+} \
+; rm -rf /var/lib/apt/lists/*
 
 # Expose default Kurento RPC control port.
 EXPOSE 8888
