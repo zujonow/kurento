@@ -3,6 +3,12 @@
 # ====================
 ARG UBUNTU_CODENAME="noble"
 
+# ---- GStreamer matroska plugin with correct keyframe marks ----
+# Ubuntu 24.04's 1.24.2 writes WebM/MKV recordings that Chrome can't seek.
+FROM ubuntu:${UBUNTU_CODENAME} AS gst-matroska
+COPY docker/kurento-media-server_local_image/gst-matroska /gst-matroska
+RUN /gst-matroska/build.sh /out
+
 FROM ubuntu:${UBUNTU_CODENAME}
 
 # Build arguments for architecture-specific packages
@@ -44,6 +50,14 @@ RUN apt-get update && \
 
 # Clean up
 RUN rm -rf /kurento-deb
+
+# Replace the packaged matroska plugin. Must stay after every apt-get above,
+# and the gst-inspect check fails the build if the plugin doesn't load.
+COPY --from=gst-matroska /out/libgstmatroska.so /tmp/libgstmatroska.so
+RUN PLUGIN="$(dpkg -L gstreamer1.0-plugins-good | grep '/libgstmatroska\.so$')" \
+    && install -m 644 /tmp/libgstmatroska.so "$PLUGIN" \
+    && rm /tmp/libgstmatroska.so \
+    && gst-inspect-1.0 webmmux >/dev/null
 
 # Expose default Kurento RPC control port.
 EXPOSE 8888
