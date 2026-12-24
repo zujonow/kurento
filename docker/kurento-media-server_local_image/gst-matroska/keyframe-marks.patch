@@ -1,0 +1,89 @@
+matroskamux: mark keyframes correctly in SimpleBlocks and BlockGroups
+
+Backport to 1.24.2 (Ubuntu 24.04) of two upstream fixes:
+- in 1.24.13: audio SimpleBlocks carry the keyframe bit
+  https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/8246
+- on the 1.28 branch: non-keyframe video BlockGroups carry a ReferenceBlock
+  https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11722
+
+Without them a Kurento WebM/MKV recording marks every VP8 frame as a
+keyframe and no Opus frame as one, and Chrome fails when seeking.
+
+Differs from upstream: a delta frame seen before any keyframe gets a
+reference of -1 instead of an offset computed from GST_CLOCK_TIME_NONE.
+
+--- a/gst/matroska/matroska-mux.h
++++ b/gst/matroska/matroska-mux.h
+@@ -71,6 +71,9 @@
+   GstClockTime start_ts;
+   GstClockTime end_ts;    /* last timestamp + (if available) duration */
+   guint64 default_duration_scaled;
++
++  /* last keyframe timestamp for ReferenceBlock calculation (video only) */
++  GstClockTime last_keyframe_ts;
+ }
+ GstMatroskaPad;
+ 
+--- a/gst/matroska/matroska-mux.c
++++ b/gst/matroska/matroska-mux.c
+@@ -657,6 +657,7 @@
+     collect_pad->track = context;
+     collect_pad->start_ts = GST_CLOCK_TIME_NONE;
+     collect_pad->end_ts = GST_CLOCK_TIME_NONE;
++    collect_pad->last_keyframe_ts = GST_CLOCK_TIME_NONE;
+     collect_pad->tags = gst_tag_list_new_empty ();
+     gst_tag_list_set_scope (collect_pad->tags, GST_TAG_SCOPE_STREAM);
+   }
+@@ -4008,7 +4009,7 @@
+   guint64 block_duration, duration_diff = 0;
+   gboolean is_video_keyframe = FALSE;
+   gboolean is_video_invisible = FALSE;
+-  gboolean is_audio_only = FALSE;
++  gboolean is_audio_only = FALSE, is_audio = FALSE;
+   gboolean is_min_duration_reached = FALSE;
+   gboolean is_max_duration_exceeded = FALSE;
+   GstMatroskamuxPad *pad;
+@@ -4094,6 +4095,10 @@
+    * related arithmetic, so apply the timestamp offset if we have one */
+   buffer_timestamp += mux->cluster_timestamp_offset;
+ 
++  if (is_video_keyframe)
++    collect_pad->last_keyframe_ts = buffer_timestamp;
++
++  is_audio = collect_pad->track->type == GST_MATROSKA_TRACK_TYPE_AUDIO;
+   is_audio_only = (collect_pad->track->type == GST_MATROSKA_TRACK_TYPE_AUDIO) &&
+       (mux->num_streams == 1);
+   is_min_duration_reached = (mux->min_cluster_duration == 0
+@@ -4247,7 +4252,7 @@
+   }
+ 
+   if (mux->doctype_version > 1 && !write_duration && !cmeta) {
+-    if (is_video_keyframe)
++    if (is_video_keyframe || is_audio)
+       flags |= 0x80;
+ 
+     hdr =
+@@ -4271,6 +4276,23 @@
+         relative_timestamp, flags);
+     if (write_duration)
+       gst_ebml_write_uint (ebml, GST_MATROSKA_ID_BLOCKDURATION, block_duration);
++
++    /* A BlockGroup without a ReferenceBlock is a keyframe by definition, so
++     * non-keyframe video has to carry one. Pointing at the previous keyframe
++     * is an approximation, but enough to mark the block as a delta unit. */
++    if (collect_pad->track->type == GST_MATROSKA_TRACK_TYPE_VIDEO
++        && !is_video_keyframe) {
++      gint64 reference_offset = -1;
++
++      if (GST_CLOCK_TIME_IS_VALID (collect_pad->last_keyframe_ts)) {
++        reference_offset =
++            (gint64) gst_util_uint64_scale (collect_pad->last_keyframe_ts, 1,
++            mux->time_scale) - (gint64) gst_util_uint64_scale (buffer_timestamp,
++            1, mux->time_scale);
++      }
++      gst_ebml_write_sint (ebml, GST_MATROSKA_ID_REFERENCEBLOCK,
++          reference_offset);
++    }
+ 
+     if (!strcmp (collect_pad->track->codec_id, GST_MATROSKA_CODEC_ID_AUDIO_OPUS)
+         && cmeta) {
